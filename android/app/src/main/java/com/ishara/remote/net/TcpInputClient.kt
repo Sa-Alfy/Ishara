@@ -12,7 +12,10 @@ import java.util.ArrayDeque
 /**
  * Plain TCP transport client for M1 (port 47801, TCP_NODELAY enabled).
  *
- * - Coalesces pending move deltas (pendingDx / pendingDy) instead of queuing every touch event.
+ * - Coalesces consecutive pending move deltas while preserving strict ordering
+ *   with button/control events (e.g. move -> down -> move -> up).
+ * - Gives each connection its own Session state so an old thread can never
+ *   interfere with a new session or emit stale UI callbacks.
  * - Sends a keepalive ping every 2 seconds.
  * - Treats 6 seconds without any received data/pong as disconnected.
  */
@@ -30,177 +33,235 @@ class TcpInputClient(
         data class Error(val message: String) : State()
     }
 
-    private val lock = Object()
-    private val controlQueue = ArrayDeque<String>()
-    private var pendingDx = 0
-    private var pendingDy = 0
+    private sealed class OutItem {
+        data class Control(val json: String) : OutItem()
+        data class Move(var dx: Int, var dy: Int) : OutItem()
+    }
+
+    private inner class Session(private val host: String) {
+        val lock = Object()
+        val queue = ArrayDeque<OutItem>()
+
+        @Volatile
+        var running = true
+
+        @Volatile
+        var socket: Socket? = null
+
+        @Volatile
+        var workerThread: Thread? = null
+
+        fun start() {
+            val thread = Thread({ runSession() }, "IsharaTcpClient")
+            workerThread = thread
+            thread.start()
+        }
+
+        fun cancel() {
+            running = false
+            synchronized(lock) {
+                queue.clear()
+                lock.notifyAll()
+            }
+            try {
+                socket?.close()
+            } catch (_: Exception) {
+            }
+            workerThread?.interrupt()
+        }
+
+        fun enqueueMove(dx: Int, dy: Int) {
+            if (!running || (dx == 0 && dy == 0)) return
+            synchronized(lock) {
+                if (!running) return
+                val tail = queue.peekLast()
+                if (tail is OutItem.Move) {
+                    tail.dx += dx
+                    tail.dy += dy
+                } else {
+                    queue.addLast(OutItem.Move(dx, dy))
+                }
+                lock.notifyAll()
+            }
+        }
+
+        fun enqueueControl(json: String) {
+            if (!running) return
+            synchronized(lock) {
+                if (!running) return
+                queue.addLast(OutItem.Control(json))
+                lock.notifyAll()
+            }
+        }
+
+        private fun runSession() {
+            var activeSocket: Socket? = null
+            var readerThread: Thread? = null
+            var errorMessage: String? = null
+
+            try {
+                val s = Socket()
+                socket = s
+                if (!running) {
+                    s.close()
+                    return
+                }
+
+                s.tcpNoDelay = true
+                s.soTimeout = readTimeoutMs
+                s.connect(InetSocketAddress(host, port), connectTimeoutMs)
+                activeSocket = s
+
+                if (!running) {
+                    return
+                }
+
+                val writer = BufferedWriter(OutputStreamWriter(s.getOutputStream(), StandardCharsets.UTF_8))
+                val reader = BufferedReader(InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8))
+
+                synchronized(lock) {
+                    queue.addFirst(OutItem.Control("""{"t":"hello","protocolVersion":1,"capabilities":["input"]}"""))
+                }
+
+                reportState(this, State.Connected)
+
+                readerThread = Thread({
+                    try {
+                        while (running) {
+                            val line = reader.readLine() ?: break
+                            if (line.isEmpty()) continue
+                        }
+                    } catch (_: Exception) {
+                        // SocketTimeoutException (6s without data/pong) or IOException on close
+                    } finally {
+                        if (running) {
+                            running = false
+                            synchronized(lock) { lock.notifyAll() }
+                        }
+                    }
+                }, "IsharaTcpReader")
+                readerThread.start()
+
+                var lastPingAt = System.currentTimeMillis()
+
+                while (running) {
+                    var nextItem: OutItem? = null
+
+                    synchronized(lock) {
+                        if (!running) return@synchronized
+
+                        if (queue.isEmpty()) {
+                            val now = System.currentTimeMillis()
+                            val remainingWait = pingIntervalMs - (now - lastPingAt)
+                            if (remainingWait > 0) {
+                                lock.wait(remainingWait)
+                            }
+                        }
+
+                        if (!running) return@synchronized
+
+                        val nowAfterWait = System.currentTimeMillis()
+                        if (nowAfterWait - lastPingAt >= pingIntervalMs) {
+                            queue.addLast(OutItem.Control("""{"t":"ping"}"""))
+                            lastPingAt = nowAfterWait
+                        }
+
+                        if (queue.isNotEmpty()) {
+                            nextItem = queue.removeFirst()
+                        }
+                    }
+
+                    when (val item = nextItem) {
+                        is OutItem.Control -> {
+                            writer.write(item.json)
+                            writer.write("\n")
+                            writer.flush()
+                        }
+                        is OutItem.Move -> {
+                            if (item.dx != 0 || item.dy != 0) {
+                                writer.write("""{"t":"move","dx":${item.dx},"dy":${item.dy}}""")
+                                writer.write("\n")
+                                writer.flush()
+                            }
+                        }
+                        null -> {}
+                    }
+                }
+            } catch (e: Exception) {
+                if (running) {
+                    errorMessage = e.message ?: "Connection failed"
+                }
+            } finally {
+                running = false
+                try {
+                    activeSocket?.close()
+                } catch (_: Exception) {
+                }
+                try {
+                    socket?.close()
+                } catch (_: Exception) {
+                }
+                socket = null
+                readerThread?.interrupt()
+
+                val finalError = errorMessage
+                if (finalError != null) {
+                    reportState(this, State.Error(finalError))
+                } else {
+                    reportState(this, State.Disconnected)
+                }
+            }
+        }
+    }
+
+    private val sessionLock = Object()
 
     @Volatile
-    private var running = false
-
-    @Volatile
-    private var socket: Socket? = null
-    private var workerThread: Thread? = null
+    private var activeSession: Session? = null
 
     fun connect(host: String) {
-        disconnect()
-
         val trimmedHost = host.trim()
         if (trimmedHost.isEmpty()) {
+            disconnect()
             onStateChanged(State.Error("Enter the PC IP address"))
             return
         }
 
-        running = true
-        onStateChanged(State.Connecting)
-
-        val thread = Thread({
-            runSession(trimmedHost)
-        }, "IsharaTcpClient")
-        workerThread = thread
-        thread.start()
+        val newSession = Session(trimmedHost)
+        val oldSession: Session?
+        synchronized(sessionLock) {
+            oldSession = activeSession
+            activeSession = newSession
+        }
+        oldSession?.cancel()
+        reportState(newSession, State.Connecting)
+        newSession.start()
     }
 
     fun disconnect() {
-        running = false
-        synchronized(lock) {
-            controlQueue.clear()
-            pendingDx = 0
-            pendingDy = 0
-            lock.notifyAll()
+        val oldSession: Session?
+        synchronized(sessionLock) {
+            oldSession = activeSession
+            activeSession = null
         }
-        try {
-            socket?.close()
-        } catch (_: Exception) {
+        if (oldSession != null) {
+            oldSession.cancel()
+            onStateChanged(State.Disconnected)
         }
-        socket = null
-        workerThread = null
     }
 
     fun sendMove(dx: Int, dy: Int) {
-        if (!running || (dx == 0 && dy == 0)) return
-        synchronized(lock) {
-            pendingDx += dx
-            pendingDy += dy
-            lock.notifyAll()
-        }
+        activeSession?.enqueueMove(dx, dy)
     }
 
     fun sendLeftButton(down: Boolean) {
-        if (!running) return
-        val msg = """{"t":"button","b":"left","down":$down}"""
-        synchronized(lock) {
-            controlQueue.addLast(msg)
-            lock.notifyAll()
-        }
+        activeSession?.enqueueControl("""{"t":"button","b":"left","down":$down}""")
     }
 
-    private fun runSession(host: String) {
-        var activeSocket: Socket? = null
-        var readerThread: Thread? = null
-        var errorMessage: String? = null
-
-        try {
-            val s = Socket()
-            s.tcpNoDelay = true
-            s.soTimeout = readTimeoutMs
-            s.connect(InetSocketAddress(host, port), connectTimeoutMs)
-            activeSocket = s
-            socket = s
-
-            val writer = BufferedWriter(OutputStreamWriter(s.getOutputStream(), StandardCharsets.UTF_8))
-            val reader = BufferedReader(InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8))
-
-            // Queue handshake first
-            synchronized(lock) {
-                controlQueue.addLast("""{"t":"hello","protocolVersion":1,"capabilities":["input"]}""")
-            }
-
-            onStateChanged(State.Connected)
-
-            // Reader thread enforces the 6s readTimeoutMs for incoming data/pong
-            readerThread = Thread({
-                try {
-                    while (running) {
-                        val line = reader.readLine() ?: break
-                        // Any valid line resets socket soTimeout; unknown lines are ignored.
-                        if (line.isEmpty()) continue
-                    }
-                } catch (_: Exception) {
-                    // SocketTimeoutException (6s without data/pong) or IOException on close
-                } finally {
-                    if (running) {
-                        running = false
-                        synchronized(lock) { lock.notifyAll() }
-                    }
-                }
-            }, "IsharaTcpReader")
-            readerThread.start()
-
-            var lastPingAt = System.currentTimeMillis()
-
-            while (running) {
-                var nextControl: String? = null
-                var moveDx = 0
-                var moveDy = 0
-
-                synchronized(lock) {
-                    if (!running) return@synchronized
-
-                    if (controlQueue.isEmpty() && pendingDx == 0 && pendingDy == 0) {
-                        val now = System.currentTimeMillis()
-                        val remainingWait = pingIntervalMs - (now - lastPingAt)
-                        if (remainingWait > 0) {
-                            lock.wait(remainingWait)
-                        }
-                    }
-
-                    if (!running) return@synchronized
-
-                    val nowAfterWait = System.currentTimeMillis()
-                    if (nowAfterWait - lastPingAt >= pingIntervalMs) {
-                        controlQueue.addLast("""{"t":"ping"}""")
-                        lastPingAt = nowAfterWait
-                    }
-
-                    if (controlQueue.isNotEmpty()) {
-                        nextControl = controlQueue.removeFirst()
-                    } else if (pendingDx != 0 || pendingDy != 0) {
-                        moveDx = pendingDx
-                        moveDy = pendingDy
-                        pendingDx = 0
-                        pendingDy = 0
-                    }
-                }
-
-                if (nextControl != null) {
-                    writer.write(nextControl)
-                    writer.write("\n")
-                    writer.flush()
-                } else if (moveDx != 0 || moveDy != 0) {
-                    writer.write("""{"t":"move","dx":$moveDx,"dy":$moveDy}""")
-                    writer.write("\n")
-                    writer.flush()
-                }
-            }
-        } catch (e: Exception) {
-            if (running) {
-                errorMessage = e.message ?: "Connection failed"
-            }
-        } finally {
-            running = false
-            try {
-                activeSocket?.close()
-            } catch (_: Exception) {
-            }
-            socket = null
-            readerThread?.interrupt()
-            val finalError = errorMessage
-            if (finalError != null) {
-                onStateChanged(State.Error(finalError))
-            } else {
-                onStateChanged(State.Disconnected)
-            }
+    private fun reportState(session: Session, state: State) {
+        val isCurrent = synchronized(sessionLock) { activeSession === session }
+        if (isCurrent) {
+            onStateChanged(state)
         }
     }
 

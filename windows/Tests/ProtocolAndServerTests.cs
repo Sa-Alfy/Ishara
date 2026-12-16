@@ -88,7 +88,35 @@ public sealed class ProtocolAndServerTests
     }
 
     [Fact]
-    public async Task DeadConnection_TimesOutAndDoesNotBlockNewConnection()
+    public async Task DeadConnection_TimesOutAndReleasesHeldButton()
+    {
+        var injector = new FakeInputInjector();
+        using var cts = new CancellationTokenSource();
+        await using var server = new TcpInputServer(injector, port: 0, idleTimeout: TimeSpan.FromMilliseconds(250));
+        var serverTask = server.RunAsync(cts.Token);
+        await Task.Delay(50);
+
+        // Client connects, holds left button, then goes silent (no second client replaces it)
+        using var deadClient = new TcpClient();
+        await deadClient.ConnectAsync("127.0.0.1", server.Port);
+        using var deadWriter = new StreamWriter(deadClient.GetStream(), Encoding.UTF8, leaveOpen: true)
+        {
+            AutoFlush = true,
+            NewLine = "\n"
+        };
+        await deadWriter.WriteLineAsync("""{"t":"button","b":"left","down":true}""");
+
+        // Wait for the idle timeout alone to trigger disconnect and ReleaseAll()
+        var completed = await Task.WhenAny(injector.ReleasedSignal.Task, Task.Delay(2000));
+        Assert.Same(injector.ReleasedSignal.Task, completed);
+        Assert.True(injector.ReleaseAllCalls >= 1);
+
+        cts.Cancel();
+        await serverTask;
+    }
+
+    [Fact]
+    public async Task DeadConnection_DoesNotBlockNewConnection()
     {
         var injector = new FakeInputInjector();
         using var cts = new CancellationTokenSource();

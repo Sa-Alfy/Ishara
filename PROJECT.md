@@ -167,6 +167,10 @@ ishara-remote/
 | M5 | Tray app, single exe, auto-start, APK | A fresh install works within 5 minutes |
 | M6 | Online updates (GitHub Releases: Obtainium for signed APK, Velopack for Windows) and version-mismatch "please update" message | Phone updates via Obtainium and PC updates via Velopack without losing pairing/settings; incompatible versions show "please update" |
 
+### M3 notes (security & session handling)
+- An unauthenticated connection must never replace an authenticated session.
+- Incoming line length must be limited to prevent unbounded memory allocation.
+
 ### M6 notes (online updates)
 - Distribute through public GitHub Releases; never put a GitHub token or the signing keystore in the app or the repo.
 - Android: signed release APK with the same key and a higher `versionCode` each time, installed and updated through Obtainium (no in-app updater).
