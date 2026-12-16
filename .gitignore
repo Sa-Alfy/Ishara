@@ -1,0 +1,26 @@
+# Windows / .NET
+bin/
+obj/
+*.user
+*.suo
+publish/
+
+# Android / Gradle / Kotlin
+.gradle/
+build/
+local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+.idea/
+*.iml
+captures/
+
+# Keystores (back up separately, never commit)
+*.jks
+*.keystore
+
+# OS
+.DS_Store
+Thumbs.db
