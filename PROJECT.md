@@ -165,6 +165,13 @@ ishara-remote/
 | M3 | TLS, PIN pairing, discovery, reconnect | An unpaired phone is rejected; reconnects by itself after Wi-Fi off/on |
 | M4 | Voice | Clear sound in Discord/Recorder; runs 10 minutes with the screen off |
 | M5 | Tray app, single exe, auto-start, APK | A fresh install works within 5 minutes |
+| M6 | Online updates (GitHub Releases: Obtainium for signed APK, Velopack for Windows) and version-mismatch "please update" message | Phone updates via Obtainium and PC updates via Velopack without losing pairing/settings; incompatible versions show "please update" |
+
+### M6 notes (online updates)
+- Distribute through public GitHub Releases; never put a GitHub token or the signing keystore in the app or the repo.
+- Android: signed release APK with the same key and a higher `versionCode` each time, installed and updated through Obtainium (no in-app updater).
+- Windows: Velopack (`Setup.exe` + `.nupkg` on GitHub Releases). Note: Velopack manages an installed app directory (`VelopackApp.Build().Run()`), so distribution switches from a raw portable `.exe` to a Velopack installer (`Setup.exe`), which can still wrap a self-contained (`PublishSingleFile` or multi-file) `.NET 10` build.
+- Handshake compatibility: if phone and PC are on incompatible `protocolVersion`s, show a clear `"please update"` message.
 
 Targets (to be measured, not guaranteed): input delay under 50 ms, voice delay under 150 ms.
 

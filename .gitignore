@@ -7,6 +7,8 @@ publish/
 
 # Android / Gradle / Kotlin
 .gradle/
+.gradle-home/
+.kotlin/
 build/
 local.properties
 *.apk
