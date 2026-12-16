@@ -17,9 +17,13 @@ local.properties
 *.iml
 captures/
 
-# Keystores (back up separately, never commit)
+# Keystores, passwords, and tokens (back up separately, never commit)
 *.jks
 *.keystore
+keystore.properties
+.env
+.env.*
+secrets.*
 
 # OS
 .DS_Store

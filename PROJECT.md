@@ -98,7 +98,7 @@ sequenceDiagram
 |---|---|---|
 | Android | Kotlin, XML Views | Lighter than Compose, better for a weak phone |
 | minSdk | 26 | Runs on the Oppo A1k |
-| PC | C# .NET 8, self-contained single-file publish | No separate runtime to install |
+| PC | C# .NET 10 (LTS), self-contained single-file publish | No separate runtime to install |
 | Input | Win32 `SendInput` | Standard |
 | Audio | NAudio (WASAPI) | Easy playback into CABLE Input |
 | Virtual mic | VB-CABLE | Installed once, separately |
